@@ -41,10 +41,11 @@ class FusionEmbeddingDataset(Dataset):
 
 
 class FusionMLP(nn.Module):
-    def __init__(self, dropout1: float = 0.4, dropout2: float = 0.3) -> None:
+    def __init__(self, video_dim: int = 384, audio_dim: int = 768, dropout1: float = 0.4, dropout2: float = 0.3) -> None:
         super().__init__()
+        input_dim = video_dim + audio_dim
         self.mlp = nn.Sequential(
-            nn.Linear(1408, 512),
+            nn.Linear(input_dim, 512),
             nn.ReLU(inplace=True),
             nn.Dropout(dropout1),
             nn.Linear(512, 128),
@@ -54,7 +55,7 @@ class FusionMLP(nn.Module):
         )
 
     def forward(self, video_emb: torch.Tensor, audio_emb: torch.Tensor) -> torch.Tensor:
-        fused = torch.cat([video_emb, audio_emb], dim=1)  # (batch, 1408)
+        fused = torch.cat([video_emb, audio_emb], dim=1)  # (batch, input_dim)
         logits = self.mlp(fused)  # (batch, 2)
         return logits
 
@@ -199,14 +200,18 @@ def evaluate_test_with_metrics(
 
 
 def load_embeddings_and_labels(
-    video_embed_path: Path, audio_embed_path: Path, device: torch.device
+    video_embed_path: Path, audio_embed_path: Path, device: torch.device, expected_video_dim: int = 384, expected_audio_dim: int = 768
 ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     """Load and align video/audio embeddings and labels."""
     video_data = torch.load(video_embed_path, map_location=device)
     audio_data = torch.load(audio_embed_path, map_location=device)
 
-    video_embeds = video_data["embeddings"]  # (N, 640)
-    audio_embeds = audio_data["embeddings"]  # (N, 768)
+    video_embeds = video_data["embeddings"]
+    audio_embeds = audio_data["embeddings"]
+
+    assert video_embeds.shape[1] == expected_video_dim, f"Expected video embedding dim {expected_video_dim}, but got {video_embeds.shape[1]}"
+    assert audio_embeds.shape[1] == expected_audio_dim, f"Expected audio embedding dim {expected_audio_dim}, but got {audio_embeds.shape[1]}"
+
     video_labels = video_data["labels"]  # (N,)
     audio_labels = audio_data["labels"]  # (N,)
     video_paths = video_data.get("paths", [])
@@ -350,7 +355,12 @@ def main() -> None:
     )
 
     # Build model
-    model = FusionMLP(dropout1=0.4, dropout2=0.3).to(device)
+    model = FusionMLP(
+        video_dim=train_video_embeds.shape[1],
+        audio_dim=train_audio_embeds.shape[1],
+        dropout1=0.4,
+        dropout2=0.3
+    ).to(device)
     optimizer = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=args.weight_decay)
     scaler = GradScaler(enabled=device.type == "cuda")
 

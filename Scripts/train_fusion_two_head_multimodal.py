@@ -7,7 +7,7 @@ import numpy as np
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
-from sklearn.metrics import accuracy_score, confusion_matrix, f1_score
+from sklearn.metrics import accuracy_score, confusion_matrix, f1_score, roc_auc_score
 from torch.cuda.amp import GradScaler, autocast
 from torch.utils.data import DataLoader, Dataset
 from tqdm import tqdm
@@ -36,6 +36,7 @@ class FusionEmbeddingDataset(Dataset):
         video_labels: torch.Tensor,
         audio_labels: torch.Tensor,
         four_class_labels: torch.Tensor,
+        paths: List[str] = None,
     ) -> None:
         n = video_embeddings.shape[0]
         assert audio_embeddings.shape[0] == n
@@ -48,6 +49,7 @@ class FusionEmbeddingDataset(Dataset):
         self.video_labels = video_labels.long()
         self.audio_labels = audio_labels.long()
         self.four_class_labels = four_class_labels.long()
+        self.paths = paths if paths is not None else [""] * n
 
     def __len__(self) -> int:
         return self.video_embeddings.shape[0]
@@ -59,6 +61,7 @@ class FusionEmbeddingDataset(Dataset):
             self.video_labels[idx],
             self.audio_labels[idx],
             self.four_class_labels[idx],
+            self.paths[idx],
         )
 
 
@@ -91,17 +94,20 @@ class TwoHeadMultimodalFusion(nn.Module):
         d_model: int = 256,
         num_heads: int = 8,
         dropout: float = 0.2,
+        seq_len: int = 8,
     ) -> None:
         super().__init__()
+        self.seq_len = seq_len
+        self.d_model = d_model
         self.video_proj = nn.Sequential(
-            nn.Linear(video_dim, d_model),
-            nn.LayerNorm(d_model),
+            nn.Linear(video_dim, d_model * seq_len),
+            nn.LayerNorm(d_model * seq_len),
             nn.GELU(),
             nn.Dropout(dropout),
         )
         self.audio_proj = nn.Sequential(
-            nn.Linear(audio_dim, d_model),
-            nn.LayerNorm(d_model),
+            nn.Linear(audio_dim, d_model * seq_len),
+            nn.LayerNorm(d_model * seq_len),
             nn.GELU(),
             nn.Dropout(dropout),
         )
@@ -135,30 +141,36 @@ class TwoHeadMultimodalFusion(nn.Module):
         self.four_class_head = nn.Linear(d_model, 4)
 
     def forward(self, video_emb: torch.Tensor, audio_emb: torch.Tensor):
-        v = self.video_proj(video_emb)
-        a = self.audio_proj(audio_emb)
+        # video_emb: [B, video_dim]
+        # audio_emb: [B, audio_dim]
+        v = self.video_proj(video_emb).view(-1, self.seq_len, self.d_model)
+        a = self.audio_proj(audio_emb).view(-1, self.seq_len, self.d_model)
 
         v = self.video_freq(v)
         a = self.audio_freq(a)
 
-        # Attention operates on sequence length 1 tokens from each modality.
-        v_tok = v.unsqueeze(1)
-        a_tok = a.unsqueeze(1)
+        # Unimodal features for aux heads (isolated before cross-attention, pooled)
+        v_unimodal = v.mean(dim=1)
+        a_unimodal = a.mean(dim=1)
 
-        v_from_a, _ = self.cross_attn_v_to_a(query=v_tok, key=a_tok, value=a_tok)
-        a_from_v, _ = self.cross_attn_a_to_v(query=a_tok, key=v_tok, value=v_tok)
+        # Cross-attention operates on sequence tokens
+        v_from_a, _ = self.cross_attn_v_to_a(query=v, key=a, value=a)
+        a_from_v, _ = self.cross_attn_a_to_v(query=a, key=v, value=v)
 
-        v_fused = (v_tok + v_from_a).squeeze(1)
-        a_fused = (a_tok + a_from_v).squeeze(1)
+        v_fused = v + v_from_a
+        a_fused = a + a_from_v
 
-        fused = torch.cat([v_fused, a_fused], dim=1)
+        v_fused_pooled = v_fused.mean(dim=1)
+        a_fused_pooled = a_fused.mean(dim=1)
+
+        fused = torch.cat([v_fused_pooled, a_fused_pooled], dim=1)
         fused = self.fuse_norm(fused)
         fused = self.fuse_mlp(fused)
 
-        video_logits = self.video_head(v_fused)
-        audio_logits = self.audio_head(a_fused)
+        video_logits = self.video_head(v_unimodal)
+        audio_logits = self.audio_head(a_unimodal)
         four_class_logits = self.four_class_head(fused)
-        return video_logits, audio_logits, four_class_logits, v_fused, a_fused
+        return video_logits, audio_logits, four_class_logits, v_fused_pooled, a_fused_pooled
 
 
 @torch.no_grad()
@@ -251,6 +263,8 @@ def load_split(video_embed_path: Path, audio_embed_path: Path, device: torch.dev
     a_lbl = audio_labels[matched_audio_indices].long().detach().cpu()
     c4_lbl = _build_four_class_from_two_heads(v_lbl, a_lbl)
 
+    matched_paths = [audio_paths[i] for i in matched_audio_indices]
+
     # Optional sanity check against av_type metadata when available.
     if av_types:
         _, _, c4_from_av = _build_labels_from_av_types(av_types)
@@ -267,6 +281,7 @@ def load_split(video_embed_path: Path, audio_embed_path: Path, device: torch.dev
         v_lbl,
         a_lbl,
         c4_lbl,
+        matched_paths,
     )
 
 
@@ -276,6 +291,7 @@ def make_loader(
     video_labels: torch.Tensor,
     audio_labels: torch.Tensor,
     four_class_labels: torch.Tensor,
+    paths: List[str],
     batch_size: int,
     shuffle: bool,
     num_workers: int,
@@ -287,6 +303,7 @@ def make_loader(
         video_labels=video_labels,
         audio_labels=audio_labels,
         four_class_labels=four_class_labels,
+        paths=paths,
     )
     return DataLoader(
         dataset,
@@ -298,7 +315,21 @@ def make_loader(
     )
 
 
-def info_nce_cross_modal(video_repr: torch.Tensor, audio_repr: torch.Tensor, temperature: float = 0.07) -> torch.Tensor:
+
+def info_nce_cross_modal(
+    video_repr: torch.Tensor,
+    audio_repr: torch.Tensor,
+    labels: torch.Tensor,
+    temperature: float = 0.07,
+) -> torch.Tensor:
+    # consistent classes: FF (0) or RR (3)
+    consistent_mask = (labels == 0) | (labels == 3)
+    if not consistent_mask.any():
+        return torch.tensor(0.0, device=video_repr.device)
+
+    video_repr = video_repr[consistent_mask]
+    audio_repr = audio_repr[consistent_mask]
+
     video_norm = F.normalize(video_repr, dim=1)
     audio_norm = F.normalize(audio_repr, dim=1)
 
@@ -326,7 +357,7 @@ def compute_losses(
     loss_four = F.cross_entropy(four_logits, four_labels)
 
     if contrastive_weight > 0:
-        loss_contrast = info_nce_cross_modal(video_repr, audio_repr)
+        loss_contrast = info_nce_cross_modal(video_repr, audio_repr, four_labels)
     else:
         loss_contrast = torch.zeros((), device=video_logits.device)
 
@@ -338,6 +369,84 @@ def compute_losses(
         "loss_four": float(loss_four.detach().cpu()),
         "loss_contrast": float(loss_contrast.detach().cpu()),
     }
+
+
+def get_subgroups_from_path(path_text: str) -> Tuple[str, str]:
+    gender = 'Unknown'
+    if 'Boys' in path_text or 'Boy' in path_text:
+        gender = 'Boys'
+    elif 'Girls' in path_text or 'Girl' in path_text:
+        gender = 'Girls'
+        
+    language = 'Unknown'
+    if 'Bangla' in path_text or 'bangla' in path_text:
+        language = 'Bangla'
+    elif 'English' in path_text or 'english' in path_text:
+        language = 'English'
+        
+    filename = Path(path_text).name
+    if len(filename) >= 6:
+        if language == 'Unknown':
+            if filename[2] == '1':
+                language = 'Bangla'
+            elif filename[2] == '0':
+                language = 'English'
+        if gender == 'Unknown':
+            if filename[3] in {'B', 'M'}:
+                gender = 'Boys'
+            elif filename[3] in {'G', 'F'}:
+                gender = 'Girls'
+                
+    return gender, language
+
+
+def compute_subgroup_metrics(c4_lbl_all: np.ndarray, c4_pred: np.ndarray, c4_prob: np.ndarray, paths: List[str]) -> Dict[str, Dict[str, float]]:
+    genders = []
+    languages = []
+    for p in paths:
+        g, l = get_subgroups_from_path(p)
+        genders.append(g)
+        languages.append(l)
+    genders = np.array(genders)
+    languages = np.array(languages)
+
+    subgroups = {
+        "Overall": np.ones_like(c4_lbl_all, dtype=bool),
+        "Boys": genders == "Boys",
+        "Girls": genders == "Girls",
+        "Bangla": languages == "Bangla",
+        "English": languages == "English",
+        "Boys_Bangla": (genders == "Boys") & (languages == "Bangla"),
+        "Boys_English": (genders == "Boys") & (languages == "English"),
+        "Girls_Bangla": (genders == "Girls") & (languages == "Bangla"),
+        "Girls_English": (genders == "Girls") & (languages == "English"),
+    }
+
+    report = {}
+    for name, mask in subgroups.items():
+        if not mask.any():
+            continue
+        lbls = c4_lbl_all[mask]
+        preds = c4_pred[mask]
+        probs = c4_prob[mask]
+
+        acc = float(accuracy_score(lbls, preds))
+        try:
+            f1 = float(f1_score(lbls, preds, average="macro"))
+        except Exception:
+            f1 = 0.0
+        try:
+            auc = float(roc_auc_score(lbls, probs, multi_class="ovr", average="macro"))
+        except Exception:
+            auc = 0.0
+
+        report[name] = {
+            "accuracy": acc,
+            "f1_macro": f1,
+            "auc_roc_ovr": auc,
+            "count": int(mask.sum()),
+        }
+    return report
 
 
 def train_one_epoch(
@@ -359,7 +468,7 @@ def train_one_epoch(
     c4_labels = []
 
     pbar = tqdm(loader, desc="Train", leave=False)
-    for step_idx, (v, a, v_lbl, a_lbl, c4_lbl) in enumerate(pbar, start=1):
+    for step_idx, (v, a, v_lbl, a_lbl, c4_lbl, paths) in enumerate(pbar, start=1):
         v = v.to(device, non_blocking=True)
         a = a.to(device, non_blocking=True)
         v_lbl = v_lbl.to(device, non_blocking=True)
@@ -438,13 +547,17 @@ def evaluate(model: nn.Module, loader: DataLoader, device: torch.device, split_n
     v_preds = []
     a_preds = []
     c4_preds = []
+    v_probs = []
+    a_probs = []
+    c4_probs = []
 
     v_true = []
     a_true = []
     c4_true = []
+    paths_all = []
 
     pbar = tqdm(loader, desc=f"{split_name}", leave=False)
-    for step_idx, (v, a, v_lbl, a_lbl, c4_lbl) in enumerate(pbar, start=1):
+    for step_idx, (v, a, v_lbl, a_lbl, c4_lbl, paths) in enumerate(pbar, start=1):
         v = v.to(device, non_blocking=True)
         a = a.to(device, non_blocking=True)
         v_lbl = v_lbl.to(device, non_blocking=True)
@@ -471,10 +584,14 @@ def evaluate(model: nn.Module, loader: DataLoader, device: torch.device, split_n
         v_preds.append(v_logits.argmax(dim=1).detach().cpu().numpy())
         a_preds.append(a_logits.argmax(dim=1).detach().cpu().numpy())
         c4_preds.append(c4_logits.argmax(dim=1).detach().cpu().numpy())
+        v_probs.append(F.softmax(v_logits, dim=1).detach().cpu().numpy())
+        a_probs.append(F.softmax(a_logits, dim=1).detach().cpu().numpy())
+        c4_probs.append(F.softmax(c4_logits, dim=1).detach().cpu().numpy())
 
         v_true.append(v_lbl.detach().cpu().numpy())
         a_true.append(a_lbl.detach().cpu().numpy())
         c4_true.append(c4_lbl.detach().cpu().numpy())
+        paths_all.extend(paths)
 
         if step_idx == 1 or step_idx % 20 == 0 or step_idx == len(loader):
             print(f"{split_name} step {step_idx}/{len(loader)}", flush=True)
@@ -482,10 +599,45 @@ def evaluate(model: nn.Module, loader: DataLoader, device: torch.device, split_n
     v_pred = np.concatenate(v_preds, axis=0)
     a_pred = np.concatenate(a_preds, axis=0)
     c4_pred = np.concatenate(c4_preds, axis=0)
+    v_prob = np.concatenate(v_probs, axis=0)
+    a_prob = np.concatenate(a_probs, axis=0)
+    c4_prob = np.concatenate(c4_probs, axis=0)
 
     v_lbl_all = np.concatenate(v_true, axis=0)
     a_lbl_all = np.concatenate(a_true, axis=0)
     c4_lbl_all = np.concatenate(c4_true, axis=0)
+
+    try:
+        c4_auc_roc_ovr = float(roc_auc_score(c4_lbl_all, c4_prob, multi_class="ovr", average="macro"))
+    except Exception:
+        c4_auc_roc_ovr = 0.0
+
+    from sklearn.metrics import precision_score, recall_score, roc_curve
+
+    per_class_precision = precision_score(c4_lbl_all, c4_pred, average=None, labels=[0, 1, 2, 3], zero_division=0).tolist()
+    per_class_recall = recall_score(c4_lbl_all, c4_pred, average=None, labels=[0, 1, 2, 3], zero_division=0).tolist()
+    per_class_f1 = f1_score(c4_lbl_all, c4_pred, average=None, labels=[0, 1, 2, 3], zero_division=0).tolist()
+
+    v_prob_fake = v_prob[:, 1]
+    a_prob_fake = a_prob[:, 1]
+
+    try:
+        video_head_auc = float(roc_auc_score(v_lbl_all, v_prob_fake))
+    except Exception:
+        video_head_auc = 0.5
+
+    try:
+        audio_head_auc = float(roc_auc_score(a_lbl_all, a_prob_fake))
+    except Exception:
+        audio_head_auc = 0.5
+
+    try:
+        fpr, tpr, thresholds = roc_curve(a_lbl_all, a_prob_fake)
+        fnr = 1 - tpr
+        idx = np.nanargmin(np.abs(fpr - fnr))
+        eer = float(fpr[idx])
+    except Exception:
+        eer = 0.0
 
     metrics = {
         "loss": total_loss / max(n_samples, 1),
@@ -493,7 +645,15 @@ def evaluate(model: nn.Module, loader: DataLoader, device: torch.device, split_n
         "audio_head_accuracy": accuracy_score(a_lbl_all, a_pred),
         "four_class_accuracy": accuracy_score(c4_lbl_all, c4_pred),
         "four_class_f1_macro": f1_score(c4_lbl_all, c4_pred, average="macro"),
+        "four_class_auc_roc_ovr": c4_auc_roc_ovr,
         "four_class_confusion_matrix": confusion_matrix(c4_lbl_all, c4_pred, labels=[0, 1, 2, 3]).tolist(),
+        "per_class_precision": per_class_precision,
+        "per_class_recall": per_class_recall,
+        "per_class_f1": per_class_f1,
+        "video_head_auc": video_head_auc,
+        "audio_head_auc": audio_head_auc,
+        "eer": eer,
+        "subgroups": compute_subgroup_metrics(c4_lbl_all, c4_pred, c4_prob, paths_all),
     }
     return metrics
 
@@ -581,9 +741,6 @@ def parse_args() -> argparse.Namespace:
 def main() -> None:
     args = parse_args()
 
-    torch.manual_seed(args.seed)
-    np.random.seed(args.seed)
-
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     output_dir = Path(args.output_dir)
     output_dir.mkdir(parents=True, exist_ok=True)
@@ -595,122 +752,110 @@ def main() -> None:
     val_split = load_split(Path(args.video_val_embed), Path(args.audio_val_embed), device)
     test_split = load_split(Path(args.video_test_embed), Path(args.audio_test_embed), device)
 
-    (tr_v, tr_a, tr_v_lbl, tr_a_lbl, tr_c4_lbl) = train_split
-    (va_v, va_a, va_v_lbl, va_a_lbl, va_c4_lbl) = val_split
-    (te_v, te_a, te_v_lbl, te_a_lbl, te_c4_lbl) = test_split
+    (tr_v, tr_a, tr_v_lbl, tr_a_lbl, tr_c4_lbl, tr_paths) = train_split
+    (va_v, va_a, va_v_lbl, va_a_lbl, va_c4_lbl, va_paths) = val_split
+    (te_v, te_a, te_v_lbl, te_a_lbl, te_c4_lbl, te_paths) = test_split
 
     print(f"Train: {len(tr_c4_lbl)} | Val: {len(va_c4_lbl)} | Test: {len(te_c4_lbl)}")
 
-    pin_memory = device.type == "cuda"
-    train_loader = make_loader(
-        tr_v,
-        tr_a,
-        tr_v_lbl,
-        tr_a_lbl,
-        tr_c4_lbl,
-        batch_size=args.batch_size,
-        shuffle=True,
-        num_workers=args.num_workers,
-        pin_memory=pin_memory,
-    )
-    val_loader = make_loader(
-        va_v,
-        va_a,
-        va_v_lbl,
-        va_a_lbl,
-        va_c4_lbl,
-        batch_size=args.batch_size,
-        shuffle=False,
-        num_workers=args.num_workers,
-        pin_memory=pin_memory,
-    )
-    test_loader = make_loader(
-        te_v,
-        te_a,
-        te_v_lbl,
-        te_a_lbl,
-        te_c4_lbl,
-        batch_size=args.batch_size,
-        shuffle=False,
-        num_workers=args.num_workers,
-        pin_memory=pin_memory,
-    )
+    seeds = [42, 123, 777]
+    seed_metrics = {}
 
-    model = TwoHeadMultimodalFusion(
-        video_dim=tr_v.shape[1],
-        audio_dim=tr_a.shape[1],
-        d_model=args.d_model,
-        num_heads=args.num_attn_heads,
-        dropout=args.dropout,
-    ).to(device)
+    for seed in seeds:
+        print(f"\n==========================================")
+        print(f"Starting Training for Seed {seed}")
+        print(f"==========================================")
 
-    optimizer = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=args.weight_decay)
-    scaler = GradScaler(enabled=device.type == "cuda")
+        import random
+        random.seed(seed)
+        np.random.seed(seed)
+        torch.manual_seed(seed)
+        if torch.cuda.is_available():
+            torch.cuda.manual_seed_all(seed)
 
-    # Step per batch for smoother training on embeddings.
-    total_steps = max(1, len(train_loader) * args.epochs)
-    scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=total_steps)
-
-    latest_ckpt = output_dir / "last_checkpoint.pt"
-    best_ckpt = output_dir / "best_checkpoint.pt"
-
-    if args.resume:
-        start_epoch, best_val_f1, best_epoch = maybe_resume(
-            latest_ckpt,
-            model,
-            optimizer,
-            scaler,
-            scheduler,
-            device,
+        pin_memory = device.type == "cuda"
+        train_loader = make_loader(
+            tr_v,
+            tr_a,
+            tr_v_lbl,
+            tr_a_lbl,
+            tr_c4_lbl,
+            tr_paths,
+            batch_size=args.batch_size,
+            shuffle=True,
+            num_workers=args.num_workers,
+            pin_memory=pin_memory,
         )
-        if latest_ckpt.exists():
-            print(f"Resumed from {latest_ckpt} at epoch {start_epoch}")
-    else:
+        val_loader = make_loader(
+            va_v,
+            va_a,
+            va_v_lbl,
+            va_a_lbl,
+            va_c4_lbl,
+            va_paths,
+            batch_size=args.batch_size,
+            shuffle=False,
+            num_workers=args.num_workers,
+            pin_memory=pin_memory,
+        )
+        test_loader = make_loader(
+            te_v,
+            te_a,
+            te_v_lbl,
+            te_a_lbl,
+            te_c4_lbl,
+            te_paths,
+            batch_size=args.batch_size,
+            shuffle=False,
+            num_workers=args.num_workers,
+            pin_memory=pin_memory,
+        )
+
+        model = TwoHeadMultimodalFusion(
+            video_dim=tr_v.shape[1],
+            audio_dim=tr_a.shape[1],
+            d_model=args.d_model,
+            num_heads=args.num_attn_heads,
+            dropout=args.dropout,
+        ).to(device)
+
+        optimizer = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=args.weight_decay)
+        scaler = GradScaler(enabled=device.type == "cuda")
+
+        total_steps = max(1, len(train_loader) * args.epochs)
+        scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=total_steps)
+
+        latest_ckpt = output_dir / f"last_checkpoint_seed{seed}.pt"
+        best_ckpt = output_dir / f"best_checkpoint_seed{seed}.pt"
+
         start_epoch, best_val_f1, best_epoch = 1, -1.0, -1
+        patience_counter = 0
 
-    patience_counter = 0
+        for epoch in range(start_epoch, args.epochs + 1):
+            train_metrics = train_one_epoch(
+                model=model,
+                loader=train_loader,
+                optimizer=optimizer,
+                scaler=scaler,
+                scheduler=scheduler,
+                device=device,
+                contrastive_weight=args.contrastive_weight,
+                grad_clip_norm=args.grad_clip_norm,
+            )
 
-    for epoch in range(start_epoch, args.epochs + 1):
-        train_metrics = train_one_epoch(
-            model=model,
-            loader=train_loader,
-            optimizer=optimizer,
-            scaler=scaler,
-            scheduler=scheduler,
-            device=device,
-            contrastive_weight=args.contrastive_weight,
-            grad_clip_norm=args.grad_clip_norm,
-        )
+            val_metrics = evaluate(model, val_loader, device, split_name="Val")
 
-        val_metrics = evaluate(model, val_loader, device, split_name="Val")
+            print(
+                f"Epoch {epoch:02d}/{args.epochs} | "
+                f"train_loss={train_metrics['loss']:.4f} | "
+                f"train_c4_acc={train_metrics['c4_acc']:.4f} | "
+                f"val_loss={val_metrics['loss']:.4f} | "
+                f"val_c4_acc={val_metrics['four_class_accuracy']:.4f} | "
+                f"val_c4_f1={val_metrics['four_class_f1_macro']:.4f}"
+            )
 
-        print(
-            f"Epoch {epoch:02d}/{args.epochs} | "
-            f"train_loss={train_metrics['loss']:.4f} | "
-            f"train_c4_acc={train_metrics['c4_acc']:.4f} | "
-            f"val_loss={val_metrics['loss']:.4f} | "
-            f"val_c4_acc={val_metrics['four_class_accuracy']:.4f} | "
-            f"val_c4_f1={val_metrics['four_class_f1_macro']:.4f}"
-        )
-
-        save_checkpoint(
-            path=latest_ckpt,
-            epoch=epoch,
-            model=model,
-            optimizer=optimizer,
-            scaler=scaler,
-            scheduler=scheduler,
-            best_val_f1=best_val_f1,
-            best_epoch=best_epoch,
-            args=args,
-        )
-
-        if val_metrics["four_class_f1_macro"] > best_val_f1:
-            best_val_f1 = val_metrics["four_class_f1_macro"]
-            best_epoch = epoch
-            patience_counter = 0
             save_checkpoint(
-                path=best_ckpt,
+                path=latest_ckpt,
                 epoch=epoch,
                 model=model,
                 optimizer=optimizer,
@@ -720,36 +865,94 @@ def main() -> None:
                 best_epoch=best_epoch,
                 args=args,
             )
-            print(f"Saved new best checkpoint at epoch {epoch} to {best_ckpt}")
-        else:
-            patience_counter += 1
-            print(f"No val F1 improvement for {patience_counter} epoch(s)")
 
-        if patience_counter >= args.early_stop_patience:
-            print("Early stopping triggered.")
-            break
+            if val_metrics["four_class_f1_macro"] > best_val_f1:
+                best_val_f1 = val_metrics["four_class_f1_macro"]
+                best_epoch = epoch
+                patience_counter = 0
+                save_checkpoint(
+                    path=best_ckpt,
+                    epoch=epoch,
+                    model=model,
+                    optimizer=optimizer,
+                    scaler=scaler,
+                    scheduler=scheduler,
+                    best_val_f1=best_val_f1,
+                    best_epoch=best_epoch,
+                    args=args,
+                )
+                print(f"Saved new best checkpoint at epoch {epoch} to {best_ckpt}")
+            else:
+                patience_counter += 1
+                print(f"No val F1 improvement for {patience_counter} epoch(s)")
 
-    if best_ckpt.exists():
-        ckpt = torch.load(best_ckpt, map_location=device)
-        model.load_state_dict(ckpt["model_state_dict"])
-        print(f"Loaded best checkpoint from epoch {ckpt['epoch']}")
+            if patience_counter >= args.early_stop_patience:
+                print("Early stopping triggered.")
+                break
 
-    print("Evaluating on test split...")
-    test_metrics = evaluate(model, test_loader, device, split_name="Test")
+        if best_ckpt.exists():
+            ckpt = torch.load(best_ckpt, map_location=device)
+            model.load_state_dict(ckpt["model_state_dict"])
+            print(f"Loaded best checkpoint from epoch {ckpt['epoch']}")
 
-    test_metrics["best_val_f1_macro"] = float(best_val_f1)
-    test_metrics["best_epoch"] = int(best_epoch)
-    test_metrics["class_names"] = FOUR_CLASS_NAMES
+        print("Evaluating on test split...")
+        test_metrics = evaluate(model, test_loader, device, split_name="Test")
 
-    print("=== Test Metrics ===")
-    print(json.dumps(test_metrics, indent=2))
+        test_metrics["best_val_f1_macro"] = float(best_val_f1)
+        test_metrics["best_epoch"] = int(best_epoch)
+        test_metrics["class_names"] = FOUR_CLASS_NAMES
 
-    torch.save(test_metrics, output_dir / "test_metrics.pt")
+        print(f"=== Seed {seed} Test Metrics ===")
+        print(json.dumps(test_metrics, indent=2))
+        seed_metrics[seed] = test_metrics
+
+    # Aggregate metrics across seeds
+    aggregated = {}
+    subgroup_names = ["Overall", "Boys", "Girls", "Bangla", "English", "Boys_Bangla", "Boys_English", "Girls_Bangla", "Girls_English"]
+
+    for sub in subgroup_names:
+        accs = []
+        f1s = []
+        aucs = []
+        counts = []
+        for seed in seeds:
+            m = seed_metrics[seed]
+            if "subgroups" in m and sub in m["subgroups"]:
+                accs.append(m["subgroups"][sub]["accuracy"])
+                f1s.append(m["subgroups"][sub]["f1_macro"])
+                aucs.append(m["subgroups"][sub]["auc_roc_ovr"])
+                counts.append(m["subgroups"][sub]["count"])
+
+        if len(accs) > 0:
+            aggregated[sub] = {
+                "accuracy_mean": float(np.mean(accs)),
+                "accuracy_std": float(np.std(accs)),
+                "f1_macro_mean": float(np.mean(f1s)),
+                "f1_macro_std": float(np.std(f1s)),
+                "auc_roc_ovr_mean": float(np.mean(aucs)),
+                "auc_roc_ovr_std": float(np.std(aucs)),
+                "count": int(np.mean(counts)),
+            }
+
+    print("\n=== FINAL ACADEMIC MULTI-SEED REPORT (3 SEEDS) ===")
+    print("| Subgroup | Samples | Accuracy (Mean ± Std) | F1-Macro (Mean ± Std) | AUC-ROC OvR (Mean ± Std) |")
+    print("| --- | --- | --- | --- | --- |")
+    for sub, stats in aggregated.items():
+        print(f"| {sub} | {stats['count']} | {stats['accuracy_mean']:.4f} ± {stats['accuracy_std']:.4f} | {stats['f1_macro_mean']:.4f} ± {stats['f1_macro_std']:.4f} | {stats['auc_roc_ovr_mean']:.4f} ± {stats['auc_roc_ovr_std']:.4f} |")
+
+    # Save final results
+    results_payload = {
+        "seeds": seeds,
+        "seed_metrics": seed_metrics,
+        "aggregated": aggregated,
+        "class_names": FOUR_CLASS_NAMES
+    }
+    torch.save(results_payload, output_dir / "test_metrics.pt")
     with open(output_dir / "test_metrics.json", "w", encoding="utf-8") as f:
-        json.dump(test_metrics, f, indent=2)
+        json.dump(results_payload, f, indent=2)
 
-    print(f"Saved: {output_dir / 'test_metrics.pt'}")
-    print(f"Saved: {output_dir / 'test_metrics.json'}")
+    print(f"Saved aggregated results to: {output_dir / 'test_metrics.pt'}")
+    print(f"Saved aggregated results to: {output_dir / 'test_metrics.json'}")
 
 
 if __name__ == "__main__":

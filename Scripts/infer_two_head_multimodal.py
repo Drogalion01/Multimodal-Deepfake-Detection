@@ -10,7 +10,7 @@ import numpy as np
 import torch
 import torch.nn.functional as F
 from torchvision import transforms
-from torchvision.models import ConvNeXt_Tiny_Weights, convnext_tiny
+from model_utils import SwinTinyPerFrameBackbone
 from transformers import Wav2Vec2Model, Wav2Vec2Processor
 
 from train_fusion_two_head_multimodal import FOUR_CLASS_NAMES, TwoHeadMultimodalFusion
@@ -95,14 +95,15 @@ def extract_video_embedding(
             selected = selected[:num_frames]
         clip = torch.stack(selected, dim=0)
 
-    flat = clip.to(device)
+    # clip: [num_frames, 3, image_size, image_size]
+    # SwinTinyPerFrameBackbone expects: [B, T, C, H, W]
+    # We add batch dimension B=1:
+    flat = clip.to(device).unsqueeze(0)  # [1, num_frames, 3, image_size, image_size]
 
     with torch.no_grad():
-        features = video_backbone.features(flat)
-        pooled = video_backbone.avgpool(features)
-        per_frame = torch.flatten(pooled, 1)
+        per_frame = video_backbone(flat)  # [1, num_frames, temporal_dim]
 
-    clip_embed = per_frame.mean(dim=0, keepdim=True)  # (1, 768)
+    clip_embed = per_frame.mean(dim=1)  # [1, temporal_dim]
     return clip_embed
 
 
@@ -161,6 +162,11 @@ def extract_audio_embedding(
 def build_fusion_model_from_ckpt(ckpt_path: Path, video_dim: int, audio_dim: int, device: torch.device):
     ckpt = torch.load(ckpt_path, map_location=device)
     args = ckpt.get("args", {})
+    state_dict = ckpt["model_state_dict"]
+
+    # Assert that the video_dim of the extracted feature matches the video proj dimension in state_dict
+    expected_video_dim = state_dict["video_proj.0.weight"].shape[1]
+    assert video_dim == expected_video_dim, f"Checkpoint video dimension mismatch: checkpoint expects {expected_video_dim}, but got {video_dim}"
 
     model = TwoHeadMultimodalFusion(
         video_dim=video_dim,
@@ -169,7 +175,7 @@ def build_fusion_model_from_ckpt(ckpt_path: Path, video_dim: int, audio_dim: int
         num_heads=int(args.get("num_attn_heads", 8)),
         dropout=float(args.get("dropout", 0.2)),
     ).to(device)
-    model.load_state_dict(ckpt["model_state_dict"])
+    model.load_state_dict(state_dict)
     model.eval()
     return model
 
@@ -205,7 +211,7 @@ def main() -> None:
     print(f"Using device: {device}")
     print("Loading pretrained backbones...")
 
-    video_backbone = convnext_tiny(weights=ConvNeXt_Tiny_Weights.DEFAULT).to(device).eval()
+    video_backbone = SwinTinyPerFrameBackbone(pretrained=True).to(device).eval()
     wav2vec2 = Wav2Vec2Model.from_pretrained("facebook/wav2vec2-base").to(device).eval()
     processor = Wav2Vec2Processor.from_pretrained("facebook/wav2vec2-base")
 
