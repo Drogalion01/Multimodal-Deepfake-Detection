@@ -583,7 +583,7 @@ def main() -> None:
     print(f"Best validation accuracy: {best_val_acc:.4f}")
 
     if best_ckpt_path.exists():
-        ckpt = torch.load(best_ckpt_path, map_location=device)
+        ckpt = torch.load(best_ckpt_path, map_location=device, weights_only=True)
         model.load_state_dict(ckpt["model_state_dict"])
 
     export_embeddings(model, train_export_loader, device, output_dir / "train_embeddings.pt")

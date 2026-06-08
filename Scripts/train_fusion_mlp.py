@@ -203,8 +203,8 @@ def load_embeddings_and_labels(
     video_embed_path: Path, audio_embed_path: Path, device: torch.device, expected_video_dim: int = 384, expected_audio_dim: int = 768
 ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     """Load and align video/audio embeddings and labels."""
-    video_data = torch.load(video_embed_path, map_location=device)
-    audio_data = torch.load(audio_embed_path, map_location=device)
+    video_data = torch.load(video_embed_path, map_location=device, weights_only=True)
+    audio_data = torch.load(audio_embed_path, map_location=device, weights_only=True)
 
     video_embeds = video_data["embeddings"]
     audio_embeds = audio_data["embeddings"]
@@ -394,7 +394,7 @@ def main() -> None:
 
     # Load best model and evaluate on test set
     if best_ckpt_path.exists():
-        ckpt = torch.load(best_ckpt_path, map_location=device)
+        ckpt = torch.load(best_ckpt_path, map_location=device, weights_only=True)
         model.load_state_dict(ckpt["model_state_dict"])
 
     print("\nEvaluating on test set...")

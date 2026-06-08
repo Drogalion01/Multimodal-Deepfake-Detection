@@ -238,8 +238,8 @@ def _align_by_paths(video_data: Dict, audio_data: Dict):
 
 
 def load_split(video_embed_path: Path, audio_embed_path: Path, device: torch.device):
-    video_data = torch.load(video_embed_path, map_location=device)
-    audio_data = torch.load(audio_embed_path, map_location=device)
+    video_data = torch.load(video_embed_path, map_location=device, weights_only=True)
+    audio_data = torch.load(audio_embed_path, map_location=device, weights_only=True)
 
     v_emb, a_emb, av_types = _align_by_paths(video_data, audio_data)
 
@@ -693,7 +693,7 @@ def maybe_resume(
     if not checkpoint_path.exists():
         return 1, -1.0, -1
 
-    ckpt = torch.load(checkpoint_path, map_location=device)
+    ckpt = torch.load(checkpoint_path, map_location=device, weights_only=True)
     model.load_state_dict(ckpt["model_state_dict"])
     optimizer.load_state_dict(ckpt["optimizer_state_dict"])
 
@@ -891,7 +891,7 @@ def main() -> None:
                 break
 
         if best_ckpt.exists():
-            ckpt = torch.load(best_ckpt, map_location=device)
+            ckpt = torch.load(best_ckpt, map_location=device, weights_only=True)
             model.load_state_dict(ckpt["model_state_dict"])
             print(f"Loaded best checkpoint from epoch {ckpt['epoch']}")
 

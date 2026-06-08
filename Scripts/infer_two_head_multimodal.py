@@ -160,7 +160,7 @@ def extract_audio_embedding(
 
 
 def build_fusion_model_from_ckpt(ckpt_path: Path, video_dim: int, audio_dim: int, device: torch.device):
-    ckpt = torch.load(ckpt_path, map_location=device)
+    ckpt = torch.load(ckpt_path, map_location=device, weights_only=True)
     args = ckpt.get("args", {})
     state_dict = ckpt["model_state_dict"]
 
