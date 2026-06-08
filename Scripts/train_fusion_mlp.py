@@ -12,6 +12,8 @@ from torch.cuda.amp import GradScaler, autocast
 from torch.utils.data import DataLoader, Dataset
 from tqdm import tqdm
 
+from shared.training_utils import one_hot_labels
+
 
 class FusionEmbeddingDataset(Dataset):
     """Dataset that combines precomputed video and audio embeddings."""
@@ -58,10 +60,6 @@ class FusionMLP(nn.Module):
         fused = torch.cat([video_emb, audio_emb], dim=1)  # (batch, input_dim)
         logits = self.mlp(fused)  # (batch, 2)
         return logits
-
-
-def one_hot_labels(labels: torch.Tensor, num_classes: int = 2) -> torch.Tensor:
-    return F.one_hot(labels, num_classes=num_classes).float()
 
 
 def train_one_epoch(

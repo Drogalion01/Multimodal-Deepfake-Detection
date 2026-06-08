@@ -12,20 +12,13 @@ from torch.cuda.amp import GradScaler, autocast
 from torch.utils.data import DataLoader, Dataset
 from tqdm import tqdm
 
-
-AV_TO_FOUR_CLASS = {"FF": 0, "FR": 1, "RF": 2, "RR": 3}
-FOUR_CLASS_NAMES = ["FF", "FR", "RF", "RR"]
-PAIR_TO_FOUR_CLASS = {(1, 1): 0, (1, 0): 1, (0, 1): 2, (0, 0): 3}
-
-
-def av_to_video_label(av_type: str) -> int:
-    # 1 means fake video.
-    return 1 if av_type in {"FF", "FR"} else 0
-
-
-def av_to_audio_label(av_type: str) -> int:
-    # 1 means fake audio.
-    return 1 if av_type in {"FF", "RF"} else 0
+from shared.constants import (
+    AV_TO_FOUR_CLASS,
+    FOUR_CLASS_NAMES,
+    PAIR_TO_FOUR_CLASS,
+    av_to_audio_label,
+    av_to_video_label,
+)
 
 
 class FusionEmbeddingDataset(Dataset):

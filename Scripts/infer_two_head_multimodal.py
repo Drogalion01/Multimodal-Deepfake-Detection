@@ -1,52 +1,21 @@
 import argparse
 import json
-import math
-import subprocess
 from pathlib import Path
-from typing import Dict, Tuple
+from typing import Tuple
 
 import cv2
 import numpy as np
 import torch
 import torch.nn.functional as F
-from torchvision import transforms
 from model_utils import SwinTinyPerFrameBackbone
 from transformers import Wav2Vec2Model, Wav2Vec2Processor
 
-from train_fusion_two_head_multimodal import FOUR_CLASS_NAMES, TwoHeadMultimodalFusion
+from shared.constants import FOUR_CLASS_NAMES, PAIR_TO_FOUR_CLASS
+from shared.media_utils import extract_audio_waveform, pad_or_truncate, read_video_frames
+from train_fusion_two_head_multimodal import TwoHeadMultimodalFusion
 
 
 cv2.setNumThreads(0)
-
-IMAGENET_MEAN = [0.485, 0.456, 0.406]
-IMAGENET_STD = [0.229, 0.224, 0.225]
-PAIR_TO_FOUR_CLASS = {(1, 1): 0, (1, 0): 1, (0, 1): 2, (0, 0): 3}
-
-
-def build_transform(image_size: int) -> transforms.Compose:
-    return transforms.Compose(
-        [
-            transforms.ToTensor(),
-            transforms.Resize((image_size, image_size), antialias=True),
-            transforms.Normalize(mean=IMAGENET_MEAN, std=IMAGENET_STD),
-        ]
-    )
-
-
-def sample_frame_indices(total_frames: int, fps: float, num_frames: int, clip_seconds: int) -> torch.Tensor:
-    if total_frames <= 0:
-        return torch.zeros(num_frames, dtype=torch.long)
-
-    usable_frames = total_frames
-    if fps > 0:
-        max_frames = int(math.floor(fps * clip_seconds))
-        if max_frames > 0:
-            usable_frames = min(total_frames, max_frames)
-
-    if usable_frames <= 1:
-        return torch.zeros(num_frames, dtype=torch.long)
-
-    return torch.linspace(0, usable_frames - 1, steps=num_frames).long()
 
 
 def extract_video_embedding(
@@ -57,47 +26,14 @@ def extract_video_embedding(
     image_size: int,
     clip_seconds: int,
 ) -> torch.Tensor:
-    transform = build_transform(image_size)
+    clip = read_video_frames(
+        str(video_path),
+        num_frames=num_frames,
+        image_size=image_size,
+        clip_seconds=clip_seconds,
+    )
 
-    cap = cv2.VideoCapture(str(video_path))
-    if not cap.isOpened():
-        raise RuntimeError(f"Failed to open video: {video_path}")
-
-    fps = cap.get(cv2.CAP_PROP_FPS)
-    total_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
-    indices = sample_frame_indices(total_frames, fps, num_frames, clip_seconds).tolist()
-    indices_set = set(indices)
-
-    frames: Dict[int, torch.Tensor] = {}
-    frame_idx = 0
-    max_read = total_frames if total_frames > 0 else int(max(1, fps) * clip_seconds)
-
-    while frame_idx < max_read:
-        ok, frame_bgr = cap.read()
-        if not ok:
-            break
-        if frame_idx in indices_set:
-            frame_rgb = cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2RGB)
-            frames[frame_idx] = transform(frame_rgb)
-        frame_idx += 1
-
-    cap.release()
-
-    if not frames:
-        blank = torch.zeros(3, image_size, image_size, dtype=torch.float32)
-        clip = blank.unsqueeze(0).repeat(num_frames, 1, 1, 1)
-    else:
-        fallback = next(iter(frames.values()))
-        selected = [frames.get(i, fallback) for i in indices]
-        if len(selected) < num_frames:
-            selected.extend([selected[-1]] * (num_frames - len(selected)))
-        elif len(selected) > num_frames:
-            selected = selected[:num_frames]
-        clip = torch.stack(selected, dim=0)
-
-    # clip: [num_frames, 3, image_size, image_size]
     # SwinTinyPerFrameBackbone expects: [B, T, C, H, W]
-    # We add batch dimension B=1:
     flat = clip.to(device).unsqueeze(0)  # [1, num_frames, 3, image_size, image_size]
 
     with torch.no_grad():
@@ -116,39 +52,18 @@ def extract_audio_embedding(
     duration_sec: int,
     ffmpeg_timeout_sec: int,
 ) -> torch.Tensor:
-    cmd = [
-        "ffmpeg",
-        "-nostdin",
-        "-v",
-        "error",
-        "-i",
-        str(video_path),
-        "-vn",
-        "-ac",
-        "1",
-        "-ar",
-        str(target_sr),
-        "-t",
-        str(duration_sec),
-        "-f",
-        "s16le",
-        "pipe:1",
-    ]
-
-    try:
-        res = subprocess.run(cmd, check=True, capture_output=True, timeout=ffmpeg_timeout_sec)
-        if not res.stdout:
-            waveform = np.zeros(target_sr * duration_sec, dtype=np.float32)
-        else:
-            waveform = np.frombuffer(res.stdout, dtype=np.int16).astype(np.float32) / 32768.0
-    except Exception:
-        waveform = np.zeros(target_sr * duration_sec, dtype=np.float32)
-
     target_samples = target_sr * duration_sec
-    if len(waveform) >= target_samples:
-        waveform = waveform[:target_samples]
-    else:
-        waveform = np.pad(waveform, (0, target_samples - len(waveform)), mode="constant")
+    waveform = extract_audio_waveform(
+        str(video_path),
+        target_sr=target_sr,
+        duration_sec=duration_sec,
+        ffmpeg_timeout_sec=ffmpeg_timeout_sec,
+    )
+
+    if waveform is None:
+        waveform = np.zeros(target_samples, dtype=np.float32)
+
+    waveform = pad_or_truncate(waveform, target_samples)
 
     input_values = processor(waveform, sampling_rate=target_sr, return_tensors="pt")["input_values"].to(device)
 
