@@ -1,5 +1,10 @@
+import logging
+import warnings
+
 import torch
 import torch.nn as nn
+
+logger = logging.getLogger(__name__)
 
 try:
     import timm
@@ -49,11 +54,19 @@ class SwinTinyPerFrameBackbone(nn.Module):
         self.temporal_ln = nn.LayerNorm(self.temporal_dim)
 
     def _infer_feature_dim(self) -> int:
+        _FALLBACK_DIM = 384
+        candidate = None
         try:
             if hasattr(self.model, 'num_features') and isinstance(self.model.num_features, int):
                 candidate = int(self.model.num_features)
-            else:
-                candidate = None
+        except (AttributeError, TypeError) as exc:
+            warnings.warn(
+                f"Could not read num_features from backbone: {exc}. "
+                f"Will attempt inference via forward pass.",
+                stacklevel=2,
+            )
+
+        try:
             with torch.no_grad():
                 dummy = torch.zeros(1, 3, self.frame_size, self.frame_size)
                 was_training = self.model.training
@@ -68,9 +81,20 @@ class SwinTinyPerFrameBackbone(nn.Module):
                 return candidate
             if candidate is not None:
                 return candidate
-        except Exception:
-            pass
-        return 384
+        except (RuntimeError, ValueError) as exc:
+            warnings.warn(
+                f"Forward-pass feature-dim inference failed ({type(exc).__name__}: {exc}); "
+                f"falling back to {_FALLBACK_DIM}.",
+                stacklevel=2,
+            )
+
+        if candidate is not None:
+            return candidate
+        logger.warning(
+            "Could not infer backbone feature dimension; using fallback %d.",
+            _FALLBACK_DIM,
+        )
+        return _FALLBACK_DIM
 
     def forward(self, frames: torch.Tensor) -> torch.Tensor:
         # Expect frames: [B, T, C, H, W]

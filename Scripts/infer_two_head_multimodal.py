@@ -1,5 +1,6 @@
 import argparse
 import json
+import logging
 import math
 import subprocess
 from pathlib import Path
@@ -14,6 +15,8 @@ from model_utils import SwinTinyPerFrameBackbone
 from transformers import Wav2Vec2Model, Wav2Vec2Processor
 
 from train_fusion_two_head_multimodal import FOUR_CLASS_NAMES, TwoHeadMultimodalFusion
+
+logger = logging.getLogger(__name__)
 
 
 cv2.setNumThreads(0)
@@ -138,10 +141,33 @@ def extract_audio_embedding(
     try:
         res = subprocess.run(cmd, check=True, capture_output=True, timeout=ffmpeg_timeout_sec)
         if not res.stdout:
+            logger.warning(
+                "ffmpeg produced no audio output for %s; using silence.", video_path
+            )
             waveform = np.zeros(target_sr * duration_sec, dtype=np.float32)
         else:
             waveform = np.frombuffer(res.stdout, dtype=np.int16).astype(np.float32) / 32768.0
-    except Exception:
+    except subprocess.TimeoutExpired:
+        logger.error(
+            "ffmpeg timed out after %ds extracting audio from %s; using silence.",
+            ffmpeg_timeout_sec,
+            video_path,
+        )
+        waveform = np.zeros(target_sr * duration_sec, dtype=np.float32)
+    except subprocess.CalledProcessError as exc:
+        logger.error(
+            "ffmpeg failed (exit code %d) for %s: %s; using silence.",
+            exc.returncode,
+            video_path,
+            exc.stderr.decode(errors='replace').strip() if exc.stderr else 'no stderr',
+        )
+        waveform = np.zeros(target_sr * duration_sec, dtype=np.float32)
+    except OSError as exc:
+        logger.error(
+            "OS error running ffmpeg for %s: %s; using silence.",
+            video_path,
+            exc,
+        )
         waveform = np.zeros(target_sr * duration_sec, dtype=np.float32)
 
     target_samples = target_sr * duration_sec

@@ -1,4 +1,5 @@
 import argparse
+import logging
 import math
 import random
 import subprocess
@@ -16,6 +17,8 @@ from torch.cuda.amp import GradScaler, autocast
 from torch.utils.data import DataLoader, Dataset
 from tqdm import tqdm
 from transformers import Wav2Vec2Model, Wav2Vec2Processor
+
+logger = logging.getLogger(__name__)
 
 
 @dataclass
@@ -51,25 +54,25 @@ class AudioDeepfakeDataset(Dataset):
 
     def _extract_audio_waveform(self, video_path: str) -> Optional[np.ndarray]:
         """Extract audio from mp4 using ffmpeg pipe and convert to 16kHz mono."""
+        cmd = [
+            "ffmpeg",
+            "-nostdin",
+            "-v",
+            "error",
+            "-i",
+            video_path,
+            "-vn",
+            "-ac",
+            "1",
+            "-ar",
+            str(self.target_sr),
+            "-t",
+            str(self.duration_sec),
+            "-f",
+            "s16le",
+            "pipe:1",
+        ]
         try:
-            cmd = [
-                "ffmpeg",
-                "-nostdin",
-                "-v",
-                "error",
-                "-i",
-                video_path,
-                "-vn",
-                "-ac",
-                "1",
-                "-ar",
-                str(self.target_sr),
-                "-t",
-                str(self.duration_sec),
-                "-f",
-                "s16le",
-                "pipe:1",
-            ]
             result = subprocess.run(
                 cmd,
                 check=True,
@@ -77,14 +80,26 @@ class AudioDeepfakeDataset(Dataset):
                 timeout=self.ffmpeg_timeout_sec,
             )
             if not result.stdout:
+                logger.warning("ffmpeg produced no audio output for: %s", video_path)
                 return None
             waveform = np.frombuffer(result.stdout, dtype=np.int16).astype(np.float32) / 32768.0
             return waveform
         except subprocess.TimeoutExpired:
-            print(f"ffmpeg timeout ({self.ffmpeg_timeout_sec}s) for: {video_path}")
+            logger.error(
+                "ffmpeg timed out after %ds for: %s",
+                self.ffmpeg_timeout_sec, video_path,
+            )
             return None
-        except Exception as e:
-            print(f"Error extracting audio from {video_path}: {e}")
+        except subprocess.CalledProcessError as exc:
+            logger.error(
+                "ffmpeg failed (exit code %d) for %s: %s",
+                exc.returncode,
+                video_path,
+                exc.stderr.decode(errors='replace').strip() if exc.stderr else 'no stderr',
+            )
+            return None
+        except OSError as exc:
+            logger.error("OS error running ffmpeg for %s: %s", video_path, exc)
             return None
 
     def _pad_or_truncate(self, waveform: np.ndarray) -> np.ndarray:
@@ -419,15 +434,16 @@ def select_device(force_cpu: bool = False) -> torch.device:
         major, minor = torch.cuda.get_device_capability(0)
         if major < 7:
             gpu_name = torch.cuda.get_device_name(0)
-            print(
-                f"CUDA GPU detected ({gpu_name}, sm_{major}{minor}) but unsupported by this runtime. "
-                "Falling back to CPU."
+            logger.warning(
+                "CUDA GPU detected (%s, sm_%d%d) but unsupported by this runtime. "
+                "Falling back to CPU.",
+                gpu_name, major, minor,
             )
             return torch.device("cpu")
         _ = torch.tensor([0.0], device="cuda")
         return torch.device("cuda")
-    except Exception as e:
-        print(f"CUDA unavailable at runtime ({e}). Falling back to CPU.")
+    except RuntimeError as exc:
+        logger.warning("CUDA unavailable at runtime (%s). Falling back to CPU.", exc)
         return torch.device("cpu")
 
 

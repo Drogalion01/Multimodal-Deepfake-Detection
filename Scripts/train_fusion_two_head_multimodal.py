@@ -1,5 +1,6 @@
 import argparse
 import json
+import logging
 from pathlib import Path
 from typing import Dict, List, Tuple
 
@@ -11,6 +12,8 @@ from sklearn.metrics import accuracy_score, confusion_matrix, f1_score, roc_auc_
 from torch.cuda.amp import GradScaler, autocast
 from torch.utils.data import DataLoader, Dataset
 from tqdm import tqdm
+
+logger = logging.getLogger(__name__)
 
 
 AV_TO_FOUR_CLASS = {"FF": 0, "FR": 1, "RF": 2, "RR": 3}
@@ -433,11 +436,19 @@ def compute_subgroup_metrics(c4_lbl_all: np.ndarray, c4_pred: np.ndarray, c4_pro
         acc = float(accuracy_score(lbls, preds))
         try:
             f1 = float(f1_score(lbls, preds, average="macro"))
-        except Exception:
+        except ValueError as exc:
+            logger.warning(
+                "F1 computation failed for subgroup '%s' (%d samples): %s",
+                name, int(mask.sum()), exc,
+            )
             f1 = 0.0
         try:
             auc = float(roc_auc_score(lbls, probs, multi_class="ovr", average="macro"))
-        except Exception:
+        except ValueError as exc:
+            logger.warning(
+                "AUC-ROC computation failed for subgroup '%s' (%d samples): %s",
+                name, int(mask.sum()), exc,
+            )
             auc = 0.0
 
         report[name] = {
@@ -609,7 +620,11 @@ def evaluate(model: nn.Module, loader: DataLoader, device: torch.device, split_n
 
     try:
         c4_auc_roc_ovr = float(roc_auc_score(c4_lbl_all, c4_prob, multi_class="ovr", average="macro"))
-    except Exception:
+    except ValueError as exc:
+        logger.warning(
+            "Four-class AUC-ROC OvR computation failed for %s split: %s",
+            split_name, exc,
+        )
         c4_auc_roc_ovr = 0.0
 
     from sklearn.metrics import precision_score, recall_score, roc_curve
@@ -623,12 +638,20 @@ def evaluate(model: nn.Module, loader: DataLoader, device: torch.device, split_n
 
     try:
         video_head_auc = float(roc_auc_score(v_lbl_all, v_prob_fake))
-    except Exception:
+    except ValueError as exc:
+        logger.warning(
+            "Video-head AUC computation failed for %s split: %s",
+            split_name, exc,
+        )
         video_head_auc = 0.5
 
     try:
         audio_head_auc = float(roc_auc_score(a_lbl_all, a_prob_fake))
-    except Exception:
+    except ValueError as exc:
+        logger.warning(
+            "Audio-head AUC computation failed for %s split: %s",
+            split_name, exc,
+        )
         audio_head_auc = 0.5
 
     try:
@@ -636,7 +659,11 @@ def evaluate(model: nn.Module, loader: DataLoader, device: torch.device, split_n
         fnr = 1 - tpr
         idx = np.nanargmin(np.abs(fpr - fnr))
         eer = float(fpr[idx])
-    except Exception:
+    except (ValueError, IndexError) as exc:
+        logger.warning(
+            "EER computation failed for %s split: %s",
+            split_name, exc,
+        )
         eer = 0.0
 
     metrics = {
