@@ -1,0 +1,362 @@
+# Notebook Analysis: `4-class-multimodal-deepfake-detection-framework.ipynb`
+
+> **Scope:** Full consistency audit targeting Kaggle T4 GPU execution. Issues are ranked by severity: 🔴 Critical (will crash) → 🟠 High (logical flaw / silent wrong result) → 🟡 Medium (robustness / performance risk) → 🔵 Low (style / minor).
+
+---
+
+## 🔴 CRITICAL — Will Crash or Silently Never Run
+
+### 1. `numpy<2.0.0` Downgrade Breaks `np.random.seed` at Runtime
+
+**Location:** Cell 1 (pip install), Cell 2 (seed_everything)
+
+**Problem:** The install command pins `numpy<2.0.0`, but Kaggle's 2026 base image ships numpy **2.x** compiled against Python 3.12. Downgrading to numpy 1.x (e.g., `1.26.4`) causes a **binary ABI mismatch** with the already-loaded C extensions (Cython, RAPIDS, etc.), producing:
+
+```
+ValueError: numpy.dtype size changed, may indicate binary incompatibility. Expected 96 from C header, got 88 from PyObject
+```
+
+This is exactly the error shown in Cell 2's output. **Every subsequent cell that imports numpy will also crash.**
+
+**Fix:** Remove `"numpy<2.0.0"` from the pip install. All other libraries (`timm==0.9.16`, `transformers==4.40.0`, `librosa==0.10.1`, `soundfile`, `opencv-python-headless`) are compatible with numpy 2.x.
+
+```python
+# BEFORE
+!pip install -q "numpy<2.0.0" timm==0.9.16 transformers==4.40.0 librosa==0.10.1 soundfile==0.12.1 opencv-python-headless==4.9.0.80
+
+# AFTER
+!pip install -q timm==0.9.16 transformers==4.40.0 librosa==0.10.1 soundfile==0.12.1 opencv-python-headless==4.9.0.80
+```
+
+---
+
+### 2. `Config.DEVICE` Uses `torch.device` Before `torch` Is Imported in That Scope
+
+**Location:** Config class cell (Cell 3)
+
+**Problem:** The `Config` class is defined as a plain class (not inside a function), and `DEVICE: torch.device = torch.device(...)` is evaluated at **class-definition time**. However, `torch` is imported in the `seed_everything` cell (Cell 2), which crashes due to issue #1. If that cell crashes mid-import, `torch` is not in the module namespace when the Config cell runs.
+
+Additionally, `os` is not re-imported in the Config cell — it relies on the import from Cell 2. If Cell 2 fails entirely, `os.makedirs(...)` at the bottom of the Config cell will also raise `NameError`.
+
+**Fix:** Add explicit imports at the top of the Config cell:
+```python
+import os
+import torch
+```
+
+---
+
+### 3. `extract_and_cache_dataset` Is Gated Behind `if __name__ == "__main__":` — It Will **Never Execute** in a Notebook
+
+**Location:** Section 2 batch extraction cell
+
+**Problem:** In Jupyter notebooks, the module name is always `"__main__"` so this guard *appears* to work, but the **actual problem** is logical: the feature extraction (the most expensive step) is inside this guard, which is the correct pattern *only for scripts*. In a notebook, code cells should be executed unconditionally. The dry-run verification cells in Section 3 and Section 5 also use this guard.
+
+This means if a user runs all cells top-to-bottom (the normal Kaggle workflow), these critical execution blocks **do run** — but if any prior cell failure is present (Issue #1), they are never reached.
+
+**Fix:** Remove the `if __name__ == "__main__":` guard from all notebook cells. Convert them to unconditional top-level calls:
+
+```python
+# REMOVE this guard in all notebook cells
+# if __name__ == "__main__":
+extract_and_cache_dataset(cfg.MANIFEST_PATH, cfg)
+```
+
+---
+
+### 4. `predict_video_file` Is Defined as a Standalone Function, Not a Method — Then Monkey-Patched
+
+**Location:** Section 7, inference cell
+
+**Problem:** `predict_video_file` is defined as a module-level function with `self` as its first parameter. It is then monkey-patched onto the class via:
+```python
+ForensicInferenceEngine.predict_video_file = predict_video_file
+```
+While this technically works in Python, it is an anti-pattern that will **silently break** if cells are re-run in a different order (the function definition cell could be skipped). The `generate_forensic_report` dry-run at the end depends on this patch being applied. If a user restarts and runs only the `ForensicInferenceEngine.__init__` cell and the dry-run cell, the method won't exist.
+
+**Fix:** Move `predict_video_file` inside the `ForensicInferenceEngine` class definition directly, in the same cell as `__init__`.
+
+---
+
+## 🟠 HIGH — Logical Flaws / Silent Wrong Results
+
+### 5. `DATASET_ROOT` Path Is Wrong for the FakeBDTeen Dataset on Kaggle
+
+**Location:** `Config` class, `DATASET_ROOT`
+
+**Problem:**
+```python
+DATASET_ROOT: str = '/kaggle/input/datasets/mahirashab/fakebdteen'
+```
+The Kaggle dataset input path format is `/kaggle/input/<dataset-slug>/`, not `/kaggle/input/datasets/<username>/<dataset-slug>/`. The correct path would be something like `/kaggle/input/fakebdteen/` depending on how it is added to the notebook.
+
+**Fix:** Verify the exact mount point by running `!ls /kaggle/input/` and update accordingly. A safe approach:
+```python
+import os
+DATASET_ROOT: str = next(
+    (f'/kaggle/input/{d}' for d in os.listdir('/kaggle/input') if 'fakebdteen' in d.lower()),
+    '/kaggle/input/fakebdteen'
+)
+```
+
+---
+
+### 6. Contrastive Loss Uses `torch.no_grad()` — Gradients Are Blocked From the Auxiliary Loss
+
+**Location:** `MultimodalForensicLoss.forward`
+
+**Problem:**
+```python
+with torch.no_grad():
+    v_proj = model_instance.visual_proj(batch_data["visual_feats"])
+    ...
+```
+The auxiliary contrastive loss is computed under `torch.no_grad()`. This means `contrastive` has **no gradient**, so only the cross-entropy term (`ce`) actually trains the model. The `total_loss = ce + (self.alpha * contrastive)` line adds a detached scalar — the contrastive component provides **zero training signal**. The entire `ALPHA` hyperparameter and contrastive loss design is effectively dead code.
+
+**Fix:** Remove `torch.no_grad()` from the contrastive computation block. Since this runs during the forward pass of training (where `model.train()` is set), the projection features already exist in the compute graph. Pull them from the model directly:
+
+```python
+# In forward(), use the already-computed projections from the main forward pass
+# Pass v_proj and a_proj as extra arguments, or compute without no_grad()
+v_proj = model_instance.visual_proj(batch_data["visual_feats"])
+a_proj = model_instance.audio_proj(batch_data["audio_feats"])
+v_pooled = compute_masked_average(v_proj, batch_data["visual_mask"])
+a_pooled = compute_masked_average(a_proj, batch_data["audio_mask"])
+```
+
+---
+
+### 7. Contrastive Loss Target Is Semantically Wrong for Classes 1 (FR) and 2 (RF)
+
+**Location:** `MultimodalForensicLoss.forward`
+
+**Problem:**
+```python
+target_sim = torch.where(labels == 3, 1.0, -1.0)
+```
+This pushes visual and audio embeddings **apart** (`-1.0`) for all three fake classes: FF, FR, and RF. However:
+- **Class 1 (FR): Fake Video + Real Audio** — The audio is *authentic*, so the audio embedding should be "normal." Pushing visual ↔ audio apart here is somewhat reasonable.
+- **Class 2 (RF): Real Video + Fake Audio** — The video is *authentic*. Same reasoning.
+- **Class 0 (FF): Both fake** — Both embeddings are synthetic; pushing them apart is debatable.
+
+More critically, for classes 1 and 2 where *one* modality is real and one is fake, the model is being trained to produce maximally dissimilar embeddings. This is the correct forensic intuition (detect AV mismatch), **but** the projection layers being used are class-agnostic linear layers that project to the same shared space. A cosine similarity of `-1.0` is geometrically impossible for embeddings in a shared 256-dimensional space without extreme negative correlation. The MSE loss against `-1.0` will dominate training and destabilize the CE loss.
+
+**Fix:** Use a margin-based contrastive target or clamp the target to a reachable range:
+```python
+target_sim = torch.where(labels == 3, torch.tensor(1.0), torch.tensor(0.0))
+contrastive = F.mse_loss(cosine_sim, target_sim)
+```
+
+---
+
+### 8. Visual Feature Fallback Dimension Is Inconsistent (256 vs. Real Backbone Output)
+
+**Location:** `ForensicFeatureExtractor.extract_video_features` and `MultimodalDataset.__getitem__`
+
+**Problem:** The fallback tensors for missing video features are hardcoded to dim `256`:
+```python
+return torch.zeros((1, self.cfg.PROJECTION_DIM), dtype=torch.float32)  # dim=256
+# and in Dataset:
+visual_feats = torch.zeros((1, 256), dtype=torch.float32)
+```
+But `efficientnetv2_rw_m` (the actual backbone) outputs **1792-dimensional** features (its penultimate layer before the head), not 256. The real visual embeddings will be `[T, 1792]`, while fallback zeros will be `[1, 256]`. When these are mixed in the same collated batch, the `pad_sequence` call will either **error** (dimension mismatch) or silently produce wrong results.
+
+**Fix:** Either (a) probe the backbone output dimension at init time and use it for fallbacks, or (b) add a pooling/projection step in `extract_video_features` immediately after the backbone so the outputs are consistently 256-dim before saving.
+
+> **Note:** The `CrossModalAttentionFusion` model is instantiated with `video_dim=256`, which would also be wrong if the raw backbone is 1792-d. The projection step must happen *before* saving to the `.pt` cache.
+
+---
+
+### 9. Audio Fallback Dimension Is Also Wrong (1024 vs. XLS-R 300M Output)
+
+**Location:** `ForensicFeatureExtractor.extract_audio_features` and `MultimodalDataset.__getitem__`
+
+**Problem:** The fallback audio tensors use `1024` dimensions, matching the XLS-R 300M hidden size. This is actually correct for XLS-R. However, the `MultimodalDataset` fallback is:
+```python
+audio_feats = torch.zeros((1, 1024), dtype=torch.float32)
+```
+This dimension (1024) is correct for XLS-R. But there is a subtle issue: the `audio_processor` call may fail with an `OOM` or timeout for very long audio clips on Kaggle's T4 (16GB VRAM), since the full waveform is passed as a single sequence without chunking.
+
+---
+
+### 10. `file_id` Construction in Manifest Has a Bug for Flat Directory Structures
+
+**Location:** `generate_dataset_manifest`
+
+**Problem:**
+```python
+file_id = "/".join(rel_path.parts[:-1]) + "/" + full_path.stem
+```
+If the file is directly in `DATASET_ROOT` with no subdirectories (`rel_path.parts[:-1]` is empty), this produces `"/" + stem`, creating a leading slash. Then:
+```python
+safe_file_id = record["file_id"].replace("/", "_")
+```
+Would produce `"_stem"` (underscore prefix), which is a valid but confusing filename. More importantly, the feature file would be saved as `_stem.pt` and the lookup in `MultimodalDataset` would need to produce the same `safe_file_id`. This is fragile.
+
+**Fix:** Use `str(rel_path.with_suffix("")).replace(os.sep, "/")` for a cleaner, unambiguous `file_id`.
+
+---
+
+## 🟡 MEDIUM — Robustness / Performance Risks
+
+### 11. No LR Scheduler — Training May Plateau or Diverge After Initial Epochs
+
+**Location:** `execute_identity_aware_training`
+
+**Problem:** A fixed `learning_rate=1e-4` is used for all 15 epochs. Without a scheduler (e.g., CosineAnnealingLR or ReduceLROnPlateau), the model is likely to stagnate after a few epochs. For a cross-attention transformer architecture this is particularly harmful.
+
+**Fix:** Add a scheduler:
+```python
+scheduler = optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=config.EPOCHS, eta_min=1e-6)
+# In epoch loop, after validation:
+scheduler.step()
+```
+
+---
+
+### 12. `BATCH_SIZE=16` with `efficientnetv2_rw_m` + `wav2vec2-xls-r-300m` Will Likely OOM on T4
+
+**Location:** `Config`, `ForensicFeatureExtractor`
+
+**Problem:** During *extraction* (Section 2), the XLS-R 300M model processes entire audio sequences at once. A typical 5–10 second audio clip at 16kHz produces 80,000–160,000 input values. XLS-R's convolutional frontend downsamples this to ~5,000 tokens. Processing even a single clip requires loading the 1.2GB XLS-R weights + activations. The `BATCH_SIZE=16` during **training** is fine (features are pre-extracted), but during extraction, each video is processed one at a time — this is safe but very slow (~3-5 min/video on T4 with XLS-R 300M).
+
+**Recommendation:** Consider chunking long audio clips into 10-second windows and averaging the embeddings, or switching to a lighter audio backbone like `wav2vec2-base`.
+
+---
+
+### 13. `gkf.split` Receives `labels_list` as `y` — GroupKFold Ignores `y` Completely
+
+**Location:** `execute_identity_aware_training`
+
+**Problem:**
+```python
+gkf = GroupKFold(n_splits=min(3, len(set(identities))))
+for fold_idx, (train_indices, val_indices) in enumerate(gkf.split(manifest, labels_list, groups=identities)):
+```
+`GroupKFold.split` signature is `split(X, y=None, groups=None)`. The `y` parameter is **ignored** by GroupKFold — it uses only the `groups` array. Passing `labels_list` as `y` is harmless but misleading. There is no stratification happening here.
+
+**Implication:** If one identity has 90% of class 0 samples, that class imbalance will not be distributed across folds. The `compute_class_weights` call mitigates this, but fold-level class distributions can still be severely skewed.
+
+**Fix:** Use `StratifiedGroupKFold` if available (sklearn ≥ 0.24):
+```python
+from sklearn.model_selection import StratifiedGroupKFold
+sgkf = StratifiedGroupKFold(n_splits=min(3, len(set(identities))))
+for fold_idx, (train_indices, val_indices) in enumerate(sgkf.split(manifest, labels_list, groups=identities)):
+```
+
+---
+
+### 14. `validate_one_epoch` Passes `model` (in `torch.no_grad()`) to `MultimodalForensicLoss` Which Re-runs Projections
+
+**Location:** `validate_one_epoch`, `MultimodalForensicLoss.forward`
+
+**Problem:** During validation, the loss is computed via:
+```python
+loss, ce, contr = criterion(logits, batch["labels"], model, batch)
+```
+Inside `criterion.forward`, even though it's wrapped in `torch.no_grad()` at the outer scope (from `validate_one_epoch`), the inner `with torch.no_grad():` in the loss function re-applies projections. This is wasteful — it re-runs `visual_proj` and `audio_proj` during validation even though the contrastive loss is not used for gradient updates. Minor, but doubles the visual/audio projection computation for every validation batch.
+
+---
+
+### 15. Mock Test in Section 7 Creates a `.mp4` File With Text Content — Will Crash `cv2.VideoCapture`
+
+**Location:** Section 7 dry-run block
+
+**Problem:**
+```python
+sample_evidence_clip = os.path.join(cfg.BASE_DIR, "unseen_evidence_footage.mp4")
+with open(sample_evidence_clip, 'w') as simulated_file:
+    simulated_file.write("MOCK MULTIMEDIA DATA STRING")
+```
+`cv2.VideoCapture()` and `librosa.load()` will fail on a text file with a `.mp4` extension. The `generate_forensic_report` function's `try/except` catches this, but it prints `[CRITICAL FAILURE]` rather than a success message, giving the impression the section failed.
+
+**Fix:** Either skip the `generate_forensic_report` call in the dry-run (just test `ForensicInferenceEngine.__init__`), or use a real small test video clip from the dataset root.
+
+---
+
+## 🔵 LOW — Style / Minor Issues
+
+### 16. `torch.where` Called With Scalar Float Literals — Type Incompatibility Warning in PyTorch 2.x
+
+**Location:** `MultimodalForensicLoss.forward`
+
+```python
+target_sim = torch.where(labels == 3, 1.0, -1.0)
+```
+In PyTorch 2.x, `torch.where` with Python float scalars may raise a `UserWarning` about type promotion. Use `torch.tensor` instead:
+```python
+target_sim = torch.where(labels == 3, torch.tensor(1.0, device=labels.device), torch.tensor(-1.0, device=labels.device))
+```
+
+---
+
+### 17. `torch.load` Without `weights_only=True` — Security Warning in PyTorch 2.x+
+
+**Location:** `MultimodalDataset.__getitem__`, `ForensicInferenceEngine.__init__`
+
+```python
+payload = torch.load(feature_path, map_location='cpu')
+checkpoint = torch.load(checkpoint_path, map_location='cpu')
+```
+PyTorch 2.4+ emits a `FutureWarning` for `torch.load` without `weights_only`. On Kaggle's current environment this is just a warning, but it should be addressed:
+```python
+payload = torch.load(feature_path, map_location='cpu', weights_only=True)
+```
+
+---
+
+### 18. `Config.MANIFEST_PATH` Is Inside `BASE_DIR` — `BASE_DIR` Is a Relative Path Starting With `./`
+
+**Location:** `Config`
+
+```python
+BASE_DIR: str = './deepfake_forensics'
+MANIFEST_PATH: str = os.path.join(BASE_DIR, 'metadata_manifest.json')
+```
+On Kaggle, the working directory is `/kaggle/working/`. The relative path `./deepfake_forensics` resolves to `/kaggle/working/deepfake_forensics`, which is fine. However, in Section 3's mock test:
+```python
+with open(cfg.MANIFEST_PATH, 'w') as out_f:
+    json.dump(sample_manifest_data, out_f, indent=4)
+```
+This **overwrites** the real manifest produced by `generate_dataset_manifest` in Section 1 with mock data. If a user runs all cells sequentially, Section 5's training loop will run on 6 duplicate mock records, not the real dataset.
+
+**Fix:** Use a separate mock manifest path in test blocks, or add a check:
+```python
+MOCK_MANIFEST_PATH: str = os.path.join(BASE_DIR, 'mock_manifest.json')
+```
+
+---
+
+## Summary Table
+
+| # | Severity | Location | Issue |
+|---|----------|----------|-------|
+| 1 | 🔴 Critical | Cell 1 | `numpy<2.0.0` causes ABI crash on Kaggle 2026 |
+| 2 | 🔴 Critical | Config cell | `torch`/`os` not imported before use |
+| 3 | 🔴 Critical | All execution blocks | `if __name__ == "__main__"` is not a notebook pattern — but here it accidentally runs, masking the real issue that after a crash nothing executes |
+| 4 | 🔴 Critical | Section 7 | `predict_video_file` monkey-patched — breaks on out-of-order cell execution |
+| 5 | 🟠 High | Config | Wrong `DATASET_ROOT` path format for Kaggle |
+| 6 | 🟠 High | Loss module | Contrastive loss wrapped in `no_grad` — zero gradient signal |
+| 7 | 🟠 High | Loss module | Contrastive target `-1.0` is unreachable; destabilizes training |
+| 8 | 🟠 High | Feature extractor | Visual backbone outputs 1792-d, not 256-d — dimension mismatch |
+| 9 | 🟠 High | Feature extractor | No audio chunking → potential OOM on long clips |
+| 10 | 🟠 High | Manifest generator | `file_id` bug for flat directory structures |
+| 11 | 🟡 Medium | Training loop | No LR scheduler |
+| 12 | 🟡 Medium | Config | Batch size / OOM risk during extraction with XLS-R 300M |
+| 13 | 🟡 Medium | Training loop | `GroupKFold` doesn't stratify; use `StratifiedGroupKFold` |
+| 14 | 🟡 Medium | Validation loop | Wasteful double projection in validation pass |
+| 15 | 🟡 Medium | Section 7 dry-run | Fake `.mp4` file will cause inference crash, printing FAILURE |
+| 16 | 🔵 Low | Loss module | `torch.where` scalar float type warning |
+| 17 | 🔵 Low | Dataset / Inference | Missing `weights_only=True` in `torch.load` |
+| 18 | 🔵 Low | Mock test | Mock manifest overwrites real manifest from Section 1 |
+
+---
+
+## Recommended Priority Fixes Before Running on Kaggle
+
+1. **Fix #1 first** — remove `numpy<2.0.0`. Nothing else can run until this is resolved.
+2. **Fix #8** — add a linear projection head inside `extract_video_features` to collapse `1792 → 256` before saving `.pt` files.
+3. **Fix #6** — remove `torch.no_grad()` from the contrastive loss computation.
+4. **Fix #5** — verify the exact Kaggle dataset mount path.
+5. **Fix #4** — move `predict_video_file` into the `ForensicInferenceEngine` class body.
+6. **Fix #7** — change contrastive target from `-1.0` to `0.0`.
